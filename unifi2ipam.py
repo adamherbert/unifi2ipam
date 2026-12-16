@@ -10,6 +10,11 @@
 #   - owner      "unifi2ipam" on every row this tool creates. It never updates or deletes a row
 #                it did not create.
 #   - lastSeen   set to the time of the run for every client that is connected.
+# Rows it owns whose client is NOT connected get the same hostname/description rules from UniFi's
+# known-clients list, and their lastSeen is left alone. A row it owns for a device that has moved
+# (seen, or registered by another owner, at a different address) is a delete candidate; such
+# deletes need --prune-moved, and every run's deletes are capped by --max-deletes and withheld
+# entirely after any error.
 # Nothing is ever written if UniFi cannot be read. --dryrun reads everything and writes nothing.
 
 import argparse
@@ -27,7 +32,7 @@ import requests
 import urllib3
 import yaml
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 DEFAULT_CONFIG_PATH = Path("/etc/unifi2ipam/config.yaml")
 
 
@@ -528,20 +533,42 @@ def create_row(cfg: Config, desired: dict, last_seen: str) -> bool:
     return ipam_write(cfg, "addresses", payload, "post")
 
 
-def sync_client(cfg: Config, desired: dict, last_seen: str) -> str:
+# Delete candidates are (row, kind, reason). Nothing is deleted while the clients are reconciled:
+# every candidate is collected first and the delete phase (apply_deletes) decides, so one run's
+# deletes can be counted against the budget and all of them withheld when anything failed.
+#   move   our row at the old address of a client we just re-created or took over elsewhere
+#          (the v1.2.0 move; always on).
+#   stale  our row for a MAC that is now seen at, or registered by another owner at, a different
+#          address (owner policy 2026-12-16). Deleted only with --prune-moved.
+MOVE, STALE = "move", "stale"
+FOREIGN_MOVED = "moved/foreign-owned"
+
+
+def candidate(row: dict, kind: str, reason: str) -> tuple[dict, str, str]:
+    return (row, kind, reason)
+
+
+def sync_client(cfg: Config, desired: dict, last_seen: str) -> tuple[str, list]:
     """
-    Reconcile one connected client. Returns the outcome: created, updated, moved, takeover,
-    foreign (address held by a row we do not own: left alone), or error.
+    Reconcile one connected client. Returns (outcome, delete candidates). The outcome is one of
+    created, updated, moved, takeover, foreign (address held by a row we do not own: left alone),
+    moved/foreign-owned (another owner registers this MAC at a different address: no row of ours
+    is created for it), or error.
 
     Rules: a row we did not create is never updated or deleted, whatever MAC or address it holds.
     """
     ip, mac = desired["ip"], desired["mac"]
     try:
-        by_mac = [r for r in ipam_lookup(cfg, f"addresses/search_mac/{mac}/") if is_owned(r)]
+        all_by_mac = ipam_lookup(cfg, f"addresses/search_mac/{mac}/")
         at_ip = [r for r in ipam_lookup(cfg, f"addresses/search/{ip}/") if same_ip(r.get("ip", ""), ip)]
     except IpamError as e:
         logging.error(f"{mac} ({ip}): {e}")
-        return "error"
+        return "error", []
+
+    by_mac = [r for r in all_by_mac if is_owned(r)]
+    mine_elsewhere = [r for r in by_mac if not same_ip(r.get("ip", ""), ip)]
+    foreign_elsewhere = [r for r in all_by_mac if not is_owned(r) and not same_ip(r.get("ip", ""), ip)]
+    seen_here = f"MAC {mac} is now seen at {ip}"
 
     foreign = [r for r in at_ip if not is_owned(r)]
     if foreign:
@@ -549,35 +576,214 @@ def sync_client(cfg: Config, desired: dict, last_seen: str) -> str:
             f"{mac} ({ip}): address held by row {foreign[0].get('id')} ({foreign[0].get('hostname')!r}) "
             f"which unifi2ipam did not create — left alone"
         )
-        return "foreign"
+        return "foreign", [candidate(r, STALE, seen_here) for r in mine_elsewhere]
 
     mine_here = [r for r in at_ip if normalize_mac(r.get("mac") or "") == mac]
-    mine_elsewhere = [r for r in by_mac if not same_ip(r.get("ip", ""), ip)]
     stale_here = [r for r in at_ip if r not in mine_here]  # ours, but another MAC's row
 
     if mine_here:
         row = mine_here[0]
+        if foreign_elsewhere:
+            logging.warning(
+                f"{mac} ({ip}): connected here, but row {foreign_elsewhere[0].get('id')} owned by "
+                f"{foreign_elsewhere[0].get('owner')!r} registers it at {foreign_elsewhere[0].get('ip')} — "
+                f"our row {row.get('id')} is kept while the client is connected here"
+            )
         ok = ipam_write(cfg, f"addresses/{row['id']}/", row_changes(row, desired, last_seen), "patch")
-        return "updated" if ok else "error"
+        return ("updated" if ok else "error"), []
+
+    if foreign_elsewhere:
+        # Never create (or take over) a row of ours for a MAC that someone else registers at a
+        # different address: the device has moved and the other owner's row is the record.
+        # (2026-12-14: ah-win11 moved to Terraform row 1143 and a new row 1161 was created at
+        # the old address.)
+        f = foreign_elsewhere[0]
+        logging.warning(
+            f"{mac} ({ip}): row {f.get('id')} owned by {f.get('owner')!r} registers this MAC at "
+            f"{f.get('ip')} — no row created ({FOREIGN_MOVED})"
+        )
+        return FOREIGN_MOVED, [candidate(r, STALE, f"MAC {mac} is registered by row {f.get('id')} at {f.get('ip')}")
+                               for r in mine_elsewhere]
 
     if stale_here:
         # Our own row for a device that left this address: reuse it for the new holder.
         row = stale_here[0]
         if not ipam_write(cfg, f"addresses/{row['id']}/", row_changes(row, desired, last_seen), "patch"):
-            return "error"
-        for old in mine_elsewhere:
-            if not delete_owned(cfg, old):
-                return "error"
-        return "takeover"
+            return "error", []
+        return "takeover", [candidate(r, MOVE, f"{mac} took over our row {row['id']} at {ip}") for r in mine_elsewhere]
 
     # Nothing at this address. phpIPAM cannot change a row's IP, so a move is create-then-delete,
-    # and the old row is removed only after the new one exists.
+    # and the old row becomes a delete candidate only after the new one exists.
     if not create_row(cfg, desired, last_seen):
-        return "error"
-    for old in mine_elsewhere:
-        if not delete_owned(cfg, old):
-            return "error"
-    return "moved" if mine_elsewhere else "created"
+        return "error", []
+    cands = [candidate(r, MOVE, f"{mac} re-created at {ip}") for r in mine_elsewhere]
+    return ("moved" if mine_elsewhere else "created"), cands
+
+
+# ---------------------------------------------------------------------------
+# Owned rows of clients that are not connected
+# ---------------------------------------------------------------------------
+
+def subnet_in_scope(cfg: Config, subnet: dict) -> bool:
+    """True if any address of this phpIPAM subnet can pass the subnet filter."""
+    try:
+        net = ipaddress.ip_network(f"{subnet.get('subnet')}/{subnet.get('mask')}", strict=False)
+    except ValueError:
+        return False  # folders and malformed entries hold no addresses we reconcile
+    if cfg.include_subnets:
+        return any(net.version == s.version and net.overlaps(s) for s in cfg.include_subnets)
+    if cfg.exclude_subnets:
+        return not any(net.version == s.version and net.subnet_of(s) for s in cfg.exclude_subnets)
+    return True
+
+
+def list_owned_rows(cfg: Config, subnets: list) -> list:
+    """Every row we own inside the subnet filter. Raises IpamError on any unusable answer."""
+    rows: dict[str, dict] = {}
+    for s in subnets:
+        if not subnet_in_scope(cfg, s):
+            continue
+        for r in ipam_lookup(cfg, f"subnets/{s['id']}/addresses/"):
+            if is_owned(r) and is_in_filter(cfg, r.get("ip", "")):
+                rows[str(r.get("id"))] = r
+    return list(rows.values())
+
+
+def offline_display(user: dict | None, row: dict, mac: str) -> str:
+    """
+    The display name of a client that is not connected. The classic API has no display name, so:
+    its alias (what the integration API shows when one is set), else the description already on
+    the row (written by an earlier connected run, so it does not flip between runs), else the
+    DHCP host name, else the MAC.
+    """
+    alias = ((user or {}).get("name") or "").strip()
+    if alias:
+        return alias[:DESC_MAX]
+    current = (row.get("description") or "").strip()
+    if current:
+        return current
+    return (((user or {}).get("hostname") or "").strip() or mac)[:DESC_MAX]
+
+
+def offline_changes(row: dict, desired: dict) -> dict:
+    """Fields to PATCH on an offline client's row. lastSeen is never touched: it was not seen."""
+    return {k: desired[k] for k in ("hostname", "description", "owner", "note") if (row.get(k) or "") != desired[k]}
+
+
+def plan_offline(cfg: Config, owned: list, plans: list, clients: list, users: dict) -> tuple[list, list, dict]:
+    """
+    Pure: decide what happens to each owned row whose client is not reconciled this run.
+    Returns (patches [(row, desired)], delete candidates, outcome counts).
+    """
+    in_scope_macs = {p["mac"] for p in plans}
+    connected_at = {}
+    for c in clients:
+        if c.get("macAddress") and c.get("ipAddress"):
+            connected_at.setdefault(normalize_mac(c["macAddress"]), c["ipAddress"])
+    claimed = {p["hostname"] for p in plans if p["hostname"]}
+
+    patches, cands, outcomes = [], [], {}
+    count = lambda k: outcomes.__setitem__(k, outcomes.get(k, 0) + 1)
+    for row in owned:
+        mac = normalize_mac(row.get("mac") or "")
+        if mac in in_scope_macs:
+            continue  # reconciled as a connected client
+        if not _MAC_RE.match(mac):
+            logging.debug(f"Owned row {row.get('id')} ({row.get('ip')}) has no usable MAC — left alone")
+            count("offline-no-mac")
+            continue
+        seen = connected_at.get(mac)
+        if seen and not same_ip(seen, row.get("ip", "")):
+            # Connected outside the subnet filter (inside it, the connected pass handled it).
+            cands.append(candidate(row, STALE, f"MAC {mac} is now seen at {seen}"))
+            count("offline-stale")
+            continue
+        user = users.get(mac)
+        name, reason = curated_name(cfg, mac, user)
+        desired = {
+            "ip": row.get("ip"), "mac": mac, "hostname": name or "", "reason": reason if user else "no UniFi client record",
+            "description": offline_display(user, row, mac), "owner": OWNER, "note": LEGACY_NOTE,
+        }
+        patches.append((row, desired))
+
+    # A name a connected client holds stays with it; a name two offline rows claim goes to neither.
+    by_name: dict[str, list] = {}
+    for row, d in patches:
+        if d["hostname"]:
+            if d["hostname"] in claimed:
+                logging.warning(f"Offline row {row.get('id')}: name '{d['hostname']}' is held by a connected client — no forward name")
+                d["hostname"], d["reason"] = "", "name held by a connected client"
+            else:
+                by_name.setdefault(d["hostname"], []).append(d)
+    for name, group in by_name.items():
+        if len(group) > 1:
+            logging.warning(f"Name '{name}' claimed by offline {[d['mac'] for d in group]} — none of them gets a forward name")
+            for d in group:
+                d["hostname"], d["reason"] = "", "duplicate name"
+    return patches, cands, outcomes
+
+
+def sync_offline_row(cfg: Config, row: dict, desired: dict) -> tuple[str, list]:
+    """
+    Reconcile one owned row of a client that is not connected: curated name (or the empty marker)
+    and display name, never lastSeen. A row whose MAC another owner registers at a different
+    address is a delete candidate instead.
+    """
+    mac = desired["mac"]
+    try:
+        foreign_elsewhere = [r for r in ipam_lookup(cfg, f"addresses/search_mac/{mac}/")
+                             if not is_owned(r) and not same_ip(r.get("ip", ""), row.get("ip", ""))]
+    except IpamError as e:
+        logging.error(f"Offline row {row.get('id')} {mac} ({row.get('ip')}): {e}")
+        return "error", []
+    if foreign_elsewhere:
+        f = foreign_elsewhere[0]
+        return "offline-stale", [candidate(row, STALE, f"MAC {mac} is registered by row {f.get('id')} "
+                                                       f"(owner {f.get('owner')!r}) at {f.get('ip')}")]
+    changes = offline_changes(row, desired)
+    if not changes:
+        return "offline-unchanged", []
+    logging.info(f"Offline {mac} ({row.get('ip')}) row {row.get('id')} -> "
+                 f"{desired['hostname'] or '(no forward name)'} [{desired['reason']}]")
+    ok = ipam_write(cfg, f"addresses/{row['id']}/", changes, "patch")
+    return ("offline-updated" if ok else "error"), []
+
+
+def apply_deletes(cfg: Config, cands: list, prune_moved: bool, max_deletes: int, had_errors: bool) -> tuple[str | None, int]:
+    """
+    The delete phase. Every candidate is logged (so a dry run lists them all). Nothing is deleted
+    when the run had any error, or when more deletes are due than the budget allows. Returns
+    (failure reason or None, rows deleted).
+    """
+    unique: dict[str, tuple] = {}
+    for c in cands:
+        unique.setdefault(str(c[0].get("id")), c)
+    due = [c for c in unique.values() if c[1] == MOVE or prune_moved]
+
+    if had_errors:
+        hold = "errors earlier in this run"
+    elif len(due) > max_deletes:
+        hold = f"{len(due)} deletes due, budget is {max_deletes} (--max-deletes)"
+    else:
+        hold = None
+
+    for row, kind, reason in unique.values():
+        what = f"row {row.get('id')} {row.get('ip')} {row.get('mac')} ({row.get('hostname')!r}) [{kind}: {reason}]"
+        if hold:
+            logging.warning(f"Delete withheld ({hold}): {what}")
+        elif kind == STALE and not prune_moved:
+            logging.warning(f"Would delete (enable with --prune-moved): {what}")
+        else:
+            logging.info(f"{'[dry-run] ' if cfg.dry_run else ''}Deleting {what}")
+
+    if hold:
+        return (hold if not had_errors else None), 0
+    deleted = 0
+    for row, _kind, _reason in due:
+        if not delete_owned(cfg, row):
+            return f"delete of row {row.get('id')} failed", deleted
+        deleted += 1
+    return None, deleted
 
 
 # ---------------------------------------------------------------------------
@@ -679,7 +885,7 @@ def plan_run(cfg: Config, clients: list, users: dict) -> list:
     return plans
 
 
-def process_client(cfg: Config, plan: dict, last_seen: str) -> str:
+def process_client(cfg: Config, plan: dict, last_seen: str) -> tuple[str, list]:
     name = plan["hostname"] or "(no forward name)"
     logging.info(f"Syncing {plan['mac']} ({plan['ip']}) -> {name} [{plan['reason']}]")
     return sync_client(cfg, plan, last_seen)
@@ -689,6 +895,9 @@ def main(cfg: Config, args) -> int:
     """Main execution flow. Returns the process exit code."""
     if args.dryrun:
         logging.info("Dry run mode — phpIPAM and UniFi are read, nothing is written.")
+    if args.max_deletes < 0:
+        logging.error("--max-deletes must be 0 or more.")
+        return 1
 
     # Everything UniFi says is read first: if it fails, phpIPAM is never touched.
     clients = get_unifi_clients(cfg, args.limit, args.site_id)
@@ -700,27 +909,65 @@ def main(cfg: Config, args) -> int:
         return 1
 
     try:
-        ipam_lookup(cfg, "subnets/")  # phpIPAM must answer before the first write
+        subnets = ipam_lookup(cfg, "subnets/")  # phpIPAM must answer before the first write
     except IpamError as e:
         logging.error(f"phpIPAM is not usable: {e}. Nothing written.")
         return 1
 
     last_seen = utcnow().strftime("%Y-%m-%d %H:%M:%S")
     outcomes: dict[str, int] = {}
+    cands: list = []
+
+    def tally(outcome: str, n: int = 1) -> None:
+        outcomes[outcome] = outcomes.get(outcome, 0) + n
+
+    # 1. Connected clients.
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
         futures = {executor.submit(process_client, cfg, p, last_seen): p for p in plans}
         for future in as_completed(futures):
             try:
-                outcome = future.result()
+                outcome, found = future.result()
             except Exception as e:
                 logging.error(f"Unhandled error processing {futures[future]['mac']}: {e}")
-                outcome = "error"
-            outcomes[outcome] = outcomes.get(outcome, 0) + 1
+                outcome, found = "error", []
+            tally(outcome)
+            cands.extend(found)
+
+    # 2. Our rows whose client is not connected: names from the known-clients list, lastSeen untouched.
+    try:
+        owned = list_owned_rows(cfg, subnets)
+    except IpamError as e:
+        logging.error(f"Cannot list owned rows: {e}. Offline rows not reconciled, nothing deleted.")
+        owned = None
+        tally("error")
+    if owned is not None:
+        patches, offline_cands, counts = plan_offline(cfg, owned, plans, clients, users)
+        cands.extend(offline_cands)
+        for k, n in counts.items():
+            tally(k, n)
+        for row, desired in patches:
+            try:
+                outcome, found = sync_offline_row(cfg, row, desired)
+            except Exception as e:
+                logging.error(f"Unhandled error processing offline row {row.get('id')}: {e}")
+                outcome, found = "error", []
+            tally(outcome)
+            cands.extend(found)
+
+    # 3. Deletes, all or nothing against the budget, and none after any error.
+    failure, deleted = apply_deletes(cfg, cands, args.prune_moved, args.max_deletes, bool(outcomes.get("error")))
+    if deleted:
+        tally("deleted", deleted)
+    if failure:
+        logging.error(f"Deletes: {failure}.")
+        tally("delete-failed")
 
     no_name = sum(1 for p in plans if not p["hostname"])
     logging.info(f"Result: {dict(sorted(outcomes.items()))}; {no_name} of {len(plans)} without a forward name.")
     if outcomes.get("error"):
-        logging.error(f"{outcomes['error']} client(s) failed.")
+        logging.error(f"{outcomes['error']} client(s) or row(s) failed.")
+        return 1
+    if failure:
         return 1
     logging.info("Dry run complete." if args.dryrun else "Sync complete.")
     return 0
@@ -748,6 +995,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="UniFi site ID to use. If omitted, available sites are listed for selection.")
     parser.add_argument("--dryrun", action="store_true",
                         help="Read UniFi and phpIPAM and print what would change; write nothing.")
+    parser.add_argument("--prune-moved", action="store_true",
+                        help="Delete our rows for devices that moved: the MAC is now seen at, or registered by "
+                             "another owner (Terraform, by hand) at, a different address. Without it those "
+                             "deletes are only logged.")
+    parser.add_argument("--max-deletes", type=int, default=5, metavar="N",
+                        help="Most rows one run may delete (default: 5). If more are due, none is deleted "
+                             "and the run exits 1.")
     parser.add_argument("--workers", type=int, default=4,
                         help="Number of parallel workers for client processing (default: 4).")
     parser.add_argument("--dns-zone", type=str, default=None, metavar="ZONE",

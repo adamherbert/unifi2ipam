@@ -10,6 +10,8 @@ Synchronizes network client data from a UniFi Network Controller to a [phpIPAM](
 
 For each *connected* client that UniFi reports with an IP and MAC inside the configured subnets, the tool reconciles one phpIPAM row. UniFi is read first (clients from the integration API; alias and Local DNS Record from the classic `rest/user` API, which is the only place they exist). If either read fails or comes back empty, **nothing is written to phpIPAM and the run exits 1**.
 
+Rows the tool owns whose client is **not** connected are then corrected from the same known-clients list (their `lastSeen` is left alone), and rows of devices that moved to another address are deleted under the rails in "Devices that moved" below.
+
 ### What is written
 
 | phpIPAM field | Value |
@@ -18,7 +20,7 @@ For each *connected* client that UniFi reports with an IP and MAC inside the con
 | `description` | UniFi's display name (first 60 characters), so the inventory value is kept |
 | `owner` | `unifi2ipam` on every row the tool creates |
 | `note` | `Created by UniFi2IPAM` (the v1.0.x marker; rows carrying it are adopted as ours) |
-| `lastSeen` | UTC time of the run, set for every connected client on every run |
+| `lastSeen` | UTC time of the run, set for every connected client on every run (never for a client that is not connected) |
 | `mac`, `ip`, `subnetId` | As reported by UniFi |
 
 No phpIPAM custom field or tag is needed.
@@ -41,13 +43,38 @@ The tool only updates or deletes rows it owns (`owner = unifi2ipam`, or the v1.0
 1. The address is held by a row that is not ours: **left alone** (logged; the run still succeeds).
 2. Our row has the MAC at this address: PATCH what differs (a rename arrives here) plus `lastSeen`.
 3. Our row for a different MAC holds the address (a device left it): the row is reused for the new device.
-4. Nothing holds the address: a row is created. If our row for this MAC exists at another address it is deleted *after* the create succeeded (phpIPAM cannot change a row's IP).
+4. Nothing holds the address: a row is created. If our row for this MAC exists at another address it becomes a delete candidate *after* the create succeeded (phpIPAM cannot change a row's IP).
+5. Another owner (Terraform, a hand-made row) registers this MAC at a **different** address: the device has moved and that row is the record, so **no row of ours is created or taken over** for it. Counted as `moved/foreign-owned`.
 
-Rows of clients that have disconnected are not changed and never deleted; their `lastSeen` simply stops moving. v1.0.x deleted whatever row held an address when a create reported a conflict; that code is gone.
+v1.0.x deleted whatever row held an address when a create reported a conflict; that code is gone.
+
+### Rows of clients that are not connected
+
+After the connected clients, the tool lists every row it owns inside the subnet filter (`subnets/{id}/addresses/` for each phpIPAM subnet that overlaps the filter) and reconciles the ones whose client is not connected from UniFi's known-clients list (`rest/user`):
+
+- `hostname` follows the same rules as above: the curated name, or empty. A name a connected client holds stays with that client; a name two offline rows claim goes to neither. A row whose MAC UniFi no longer knows gets an empty `hostname` and keeps its description.
+- `description` is the alias when one is set, else the description already on the row, else the DHCP host name, else the MAC (the classic API has no display name, so this keeps it from changing between connected and offline runs).
+- `owner` and `note` are normalised as for connected rows. **`lastSeen` is never written**: the client was not seen.
+- Only fields that differ are sent, so an offline row that is already right gets no write.
+
+### Devices that moved: deletes
+
+A row of ours becomes a **delete candidate** when:
+
+- `move`: its client was just re-created (or took over our row) at another address inside the filter (the v1.2.0 move).
+- `stale`: its MAC is now **seen connected at a different address** (for example in a subnet outside the filter), or **another owner registers that MAC at a different address**.
+
+Every candidate is logged. Deletes run last, after all writes, with these rails:
+
+- `stale` deletes need `--prune-moved`; without it they are logged as `Would delete (enable with --prune-moved)` and nothing is deleted.
+- Any error in the run (a phpIPAM lookup or write that failed, an unreadable owned-row listing) withholds **every** delete.
+- If more deletes are due than `--max-deletes` (default 5), **none** is deleted and the run exits 1.
+- A failed or empty UniFi read stops the run before phpIPAM is touched; an owned-row listing that comes back empty produces no candidates.
+- The delete itself refuses any row the tool does not own.
 
 ### Exit status and dry run
 
-- Exit 0 only if every client was processed. Any phpIPAM lookup that is not a clean answer (no response, 5xx, 401, bad JSON) is an error for that client: it is never read as "not found".
+- Exit 0 only if every client and owned row was processed and no delete was withheld by the budget or failed. Any phpIPAM lookup that is not a clean answer (no response, 5xx, 401, bad JSON) is an error for that client: it is never read as "not found".
 - `--dryrun` reads UniFi **and** phpIPAM and logs each `[dry-run] would POST/PATCH/DELETE ...`. The guard sits in the request function, so no code path can send a write.
 
 ---
@@ -122,6 +149,8 @@ ipam:
 | `--dns-zone ZONE` | Zone stripped from Local DNS Records (config: `dns.zone`) |
 | `--unifi-site-name NAME` | Classic API site name (config: `unifi.site_name`) |
 | `--insecure` | Disable SSL certificate verification (opt-in, for self-signed certs) |
+| `--prune-moved` | Delete our rows for devices that moved (see "Devices that moved") |
+| `--max-deletes N` | Most rows one run may delete (default 5); more due means none is deleted and exit 1 |
 | `--config PATH` | Path to YAML config file |
 
 ---
@@ -167,6 +196,8 @@ options:
   --limit LIMIT        Maximum number of clients to fetch from UniFi (default: 1000).
   --site-id ID         UniFi site ID. If omitted, available sites are listed for selection.
   --dryrun             Read UniFi and phpIPAM, print what would change, write nothing.
+  --prune-moved        Delete our rows for devices that moved (otherwise only logged).
+  --max-deletes N      Most rows one run may delete (default: 5).
   --dns-zone ZONE      Zone stripped from Local DNS Records.
   --unifi-site-name N  Classic API site name (default: default).
   --workers WORKERS    Parallel workers for client processing (default: 4).
@@ -303,7 +334,7 @@ docker run --rm \
 - Only clients with both `ipAddress` and `macAddress` fields populated are processed. Clients without a DHCP lease are skipped.
 - Subnets must already exist in phpIPAM. The script will not create subnets — if no matching subnet is found for a client's IP, that client fails with an error and the run exits 1.
 - Tests: `python -m unittest discover -s tests` (both APIs are stubbed; no network).
-- Client processing is parallelised using a thread pool (`--workers`, default 4). 
+- Client processing is parallelised using a thread pool (`--workers`, default 4).
 
 ---
 
